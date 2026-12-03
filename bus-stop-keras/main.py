@@ -211,7 +211,7 @@ if __name__ == '__main__':
 		tst_loss,tst_acc = model.evaluate(X_tst, y_tst) # 
 		
 		unl_probs = softmax(model.predict(X_unl),axis=1)
-		unl_confs = unl_probs.max(1)
+		unl_confs = np.sort(unl_probs.max(1))
 		unl_dist = unl_probs.mean(0)
 		
 		_ids = np.arange(0,unl_len,unl_len/lab_len).astype('int32') # for downsampling
