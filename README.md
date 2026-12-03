@@ -1,4 +1,9 @@
 # BUS-stop-code
+
+CS436 experiment additions: reproducible stage seeding, runtime/JSON result
+recording, and a runner comparing 5, 10, and 15 preliminary runs. See the
+[Experiment 1 Colab instructions](bus-stop-keras/README.md#cs436-experiment-1-number-of-preliminary-runs).
+
 This code for 'Early Stopping Based on Unlabeled Samples in Text Classification', which is accepted in ACL 2022 main conference.  
 You can refer to [https://aclanthology.org/2022.acl-long.52/](https://aclanthology.org/2022.acl-long.52/).  
 

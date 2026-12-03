@@ -14,3 +14,5 @@ bus-stop-keras/params/bert_tf/
 
 # Generated experiment logs
 bus-stop-keras/logs/test_*.log
+bus-stop-keras/logs/experiment1_*.log
+bus-stop-keras/results/

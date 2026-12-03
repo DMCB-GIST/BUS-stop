@@ -8,6 +8,11 @@ import os
 import sys
 import logging
 import argparse
+import json
+import platform
+from datetime import datetime, timezone
+from pathlib import Path
+from time import perf_counter
 import numpy as np
 import tensorflow as tf
 import preliminary
@@ -27,10 +32,13 @@ formatter = logging.Formatter('%(asctime)s:%(name)s:%(levelname)s: %(message)s',
 logger.setLevel(logging.DEBUG)
 
 if __name__ == '__main__':
+	# Includes preprocessing, both stages, and evaluation; excludes imports/setup/downloads.
+	experiment_started = perf_counter()
+	started_at = datetime.now(timezone.utc).isoformat()
 	parser = argparse.ArgumentParser()
 	parser.add_argument("--task", required=True)
 	parser.add_argument("--data_path", default="")
-	parser.add_argument("--seed", type=int, default=0, help="Random seed for data shuffling")
+	parser.add_argument("--seed", type=int, default=0, help="Seed for Python, NumPy, TensorFlow, and data shuffling")
 	parser.add_argument("--pt_model", default="TFBertModel", help="Pre-trained model")
 	parser.add_argument("--pt_model_checkpoint", default="./params/bert_base/", help="Model checkpoint to load pre-trained weights")
 	parser.add_argument("--max_seq_length", type=int, default=64, help="Maximum sequence length")
@@ -48,7 +56,20 @@ if __name__ == '__main__':
 	parser.add_argument("--cali_acc_or_f1", default='f1', choices=['acc','f1'], help="Hyperparameter for calibration: f1 or acc")
 	parser.add_argument("--bias_lab_or_val", default='val', choices=['lab','val'], help="Hyperparameter for calibration: val or lab")
 	parser.add_argument("--log_prefix", default='', help="Prefix of log file name")
+	parser.add_argument("--results_file", default=None, help="Optional path for a structured JSON result (must not exist)")
 	args = vars(parser.parse_args())
+	if any(args[key] < 1 for key in ('T', 'n_base', 'epochs', 'batch_size')):
+		parser.error('T, n_base, epochs, and batch_size must be positive')
+	if not 0 <= args['seed'] < 2**32:
+		parser.error('seed must be between 0 and 2**32 - 1')
+	if args['results_file']:
+		result_path = Path(args['results_file'])
+		if result_path.exists():
+			parser.error('results_file already exists; choose a new path')
+		result_path.parent.mkdir(parents=True, exist_ok=True)
+	# Keras seeds Python, NumPy, and TensorFlow together, including layer initializers.
+	tf.keras.utils.set_random_seed(args['seed'])
+	os.makedirs('./logs', exist_ok=True)
 
 	#For logger
 	fhandler = logging.FileHandler(filename='./logs/{}main.log'.format(args["log_prefix"]), mode='a')
@@ -163,6 +184,7 @@ if __name__ == '__main__':
 		#logger.info ("Token type ids {}".format(X_unl["token_type_ids"][i]))
 		logger.info ("Token mask {}".format(X_unl["attention_mask"][i]))
 
+	preliminary_started = perf_counter()
 	with strategy.scope():
 		modeler = ConstructPtModeler(TFModel, Config, pt_model_checkpoint, max_seq_length, 
 									 num_labels, dense_dropout_prob=drop_rate, word_freeze=word_freeze,
@@ -176,6 +198,7 @@ if __name__ == '__main__':
 												learning_rate=learning_rate, val_ratio=val_ratio, T=T, n_base=n_base, 
 												verbose=verbose) #verbose=0/1/2 -> print silent/progress_bar/one_line_per_epoch. 
 	p_l_conf, c_u_cali = preliminary.obtain_outputs(preliminary_records, cali_acc_or_f1=cali_acc_or_f1, bias_lab_or_val=bias_lab_or_val)
+	preliminary_seconds = perf_counter() - preliminary_started
 
 	#logger.info("preliminary_records = {}".format(preliminary_records))
 	p_l_ = list(np.around(p_l_conf,4))
@@ -186,7 +209,16 @@ if __name__ == '__main__':
 	logger.info("****************")
 	logger.info("***Main stage***")
 	logger.info("****************")
+	main_started = perf_counter()
+	# The modeler retains the encoder and its random state. Recreate it so that
+	# every T starts the main stage from the same checkpoint and seeded RNG state.
+	del modeler
+	tf.keras.backend.clear_session()
+	tf.keras.utils.set_random_seed(GLOBAL_SEED)
 	with strategy.scope():
+		modeler = ConstructPtModeler(TFModel, Config, pt_model_checkpoint, max_seq_length,
+									 num_labels, dense_dropout_prob=drop_rate, word_freeze=word_freeze,
+									 attention_probs_dropout_prob=drop_rate, hidden_dropout_prob=drop_rate)
 		model = modeler.build_model()
 		model.compile(optimizer=tf.keras.optimizers.Adam(learning_rate=learning_rate, epsilon=1e-08), 
 					  loss=tf.keras.losses.SparseCategoricalCrossentropy(from_logits=True), 
@@ -250,5 +282,29 @@ if __name__ == '__main__':
 	logger.info('Final tst_acc : {}, tst_loss : {} \n'.format(round(tst_acc,4),round(tst_loss,4)))
 
 	logger_test.info("{} -> tst_acc : {}, tst_loss : {}".format(task_path,round(tst_acc,4),round(tst_loss,4)))
+	main_seconds = perf_counter() - main_started
+	total_seconds = perf_counter() - experiment_started
+	logger.info('Runtime seconds: preliminary=%.3f, main=%.3f, total=%.3f',
+				preliminary_seconds, main_seconds, total_seconds)
+	if args['results_file']:
+		# Store unrounded metrics; the report can round after averaging repetitions.
+		result = {
+			'schema_version': 1, 'started_at_utc': started_at, 'config': args,
+			'selected_epoch': int(stop_epoch), 'training_ended_epoch': int(epoch),
+			'test_accuracy': float(tst_acc), 'test_loss': float(tst_loss),
+			'preliminary_seconds': preliminary_seconds, 'main_seconds': main_seconds,
+			'total_seconds': total_seconds,
+			'data_counts': {'labeled': lab_len, 'unlabeled': unl_len, 'test': len(tst_examples)},
+			'environment': {
+				'python': platform.python_version(), 'tensorflow': tf.__version__,
+				'transformers': __import__('transformers').__version__,
+				'legacy_keras': os.environ.get('TF_USE_LEGACY_KERAS'),
+				'gpu_names': [tf.config.experimental.get_device_details(gpu).get('device_name', gpu.name)
+							  for gpu in available_gpus],
+			},
+		}
+		with result_path.open('x', encoding='utf-8') as result_file:
+			json.dump(result, result_file, indent=2, allow_nan=False)
+		logger.info('Structured result saved to %s', result_path)
 
 
